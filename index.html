@@ -1,0 +1,215 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Disney World wait times</title>
+<style>
+:root{color-scheme:light dark;--bg:light-dark(#fff,#10122b);--ink:light-dark(#14163a,#f3f2ff);--soft:light-dark(#5a5c7d,#b3b4d6);--line:light-dark(#dcdcea,#2d3060);--field:light-dark(#f1f1f8,#1c1f45);--head:#2a2f9e;--sun:#ffd23f}
+*{box-sizing:border-box;min-width:0}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.45 system-ui,"Segoe UI",Roboto,sans-serif}
+.in{max-width:860px;margin:auto;padding:0 16px}
+header{background:var(--head);color:#fff;padding:20px 0 18px}
+h1{font-size:30px;line-height:1.1;margin:0 0 12px;font-weight:800}
+.top{display:flex;gap:12px;align-items:center;justify-content:space-between}
+#status{font-size:14px}
+button,select,input{font:inherit;color:inherit;min-height:44px;border-radius:8px}
+button{cursor:pointer}
+:focus-visible{outline:3px solid var(--sun);outline-offset:2px}
+#refresh{background:var(--sun);color:#14163a;border:0;padding:0 18px;font-weight:700;flex:none}
+#refresh:disabled{opacity:.6;cursor:default}
+.tools{position:sticky;top:0;background:var(--bg);border-bottom:1px solid var(--line);padding:12px 0;z-index:2}
+#parks{display:flex;flex-wrap:wrap;gap:8px;margin-bottom:10px}
+#parks button{background:var(--field);border:0;padding:0 14px;font-weight:600;font-size:15px}
+#parks button[aria-pressed=true]{background:var(--head);color:#fff}
+.row{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:8px}
+select,input[type=search]{width:100%;border:1px solid var(--line);background:var(--field);padding:0 10px}
+.checks{display:flex;flex-wrap:wrap;gap:0 20px;font-size:15px}
+.checks label{display:flex;gap:8px;align-items:center;min-height:40px}
+.checks input{min-height:0;width:20px;height:20px;accent-color:#5a60e0}
+#note{margin:14px 0 0;padding:12px 14px;background:var(--sun);color:#14163a;border-radius:8px}
+#count{color:var(--soft);font-size:14px;margin:14px 0 4px}
+ul{list-style:none;margin:0;padding:0}
+li{display:grid;grid-template-columns:76px minmax(0,1fr) 44px;gap:12px;align-items:center;padding:12px 0;border-bottom:1px solid var(--line)}
+.wait{text-align:center;font-size:13px;line-height:1.15;color:var(--soft)}
+.wait b{display:block;font-size:34px;line-height:1;color:var(--ink);font-variant-numeric:tabular-nums}
+.name{font-weight:650;overflow-wrap:anywhere}
+.meta{font-size:14px;color:var(--soft)}
+.bar{height:6px;border-radius:3px;background:var(--field);margin-top:6px}
+.bar i{display:block;height:100%;border-radius:3px}
+.off .name{color:var(--soft)}
+.star{background:none;border:0;font-size:24px;padding:0;color:var(--soft);width:44px}
+.star[aria-pressed=true]{color:light-dark(#b87800,#ffd23f)}
+footer{color:var(--soft);font-size:14px;padding:20px 0 40px}
+a{color:inherit}
+@media(max-height:600px){.tools{position:static}}
+</style>
+</head>
+<body>
+<header><div class="in">
+<h1>Disney World wait times</h1>
+<div class="top"><div id="status" role="status">Loading live waits…</div><button id="refresh">Refresh</button></div>
+</div></header>
+<div class="tools"><div class="in">
+<div id="parks" role="group" aria-label="Filter by park"></div>
+<div class="row">
+<select id="sort" aria-label="Sort rides"><option value="short">Shortest wait</option><option value="long">Longest wait</option><option value="name">Name A to Z</option></select>
+<input id="search" type="search" placeholder="Find a ride" aria-label="Find a ride">
+</div>
+<div class="checks">
+<label><input type="checkbox" id="waits">Only rides with a posted wait</label>
+<label><input type="checkbox" id="favs">Only favorites</label>
+</div>
+</div></div>
+<main class="in">
+<div id="note" role="alert" hidden></div>
+<p id="count"></p>
+<ul id="list"></ul>
+<footer>Data: <a href="https://themeparks.wiki/">ThemeParks.wiki</a>. Unofficial, not affiliated with Disney. Refreshes every 5 minutes while this page is open. Confirm waits in the My Disney Experience app.</footer>
+</main>
+<script>
+{
+const API = 'https://api.themeparks.wiki/v1/entity/';
+const REFRESH_MS = 5 * 60 * 1000;
+const PARKS = [
+  { id: '75ea578a-adc8-4116-a54d-dccb60765ef9', name: 'Magic Kingdom' },
+  { id: '47f90d2c-e191-4239-a466-5892ef59a88b', name: 'EPCOT' },
+  { id: '288747d1-8b4f-4a64-867e-ea7c9b27bad8', name: 'Hollywood Studios' },
+  { id: '1c84a229-8862-4648-9c71-378ddd2c7693', name: 'Animal Kingdom' },
+];
+const STATUS = { OPERATING: 'Open', DOWN: 'Down', CLOSED: 'Closed', REFURBISHMENT: 'Refurb' };
+const KEY = 'wdw-waits-v1';
+const $ = id => document.getElementById(id);
+const isNum = n => typeof n === 'number' && isFinite(n);
+
+// Saved settings and the last good data. Storage can be missing, so failures are ignored.
+let saved = {};
+try { saved = JSON.parse(localStorage.getItem(KEY)) || {}; } catch {}
+const prefs = { park: 'all', sort: 'short', waits: true, favs: false, ...saved.prefs };
+const favs = new Set(saved.favs || []);
+const data = saved.data || {};          // parkId -> { at, rides }
+let failed = [], busy = false, lastTry = 0;
+const save = () => { try { localStorage.setItem(KEY, JSON.stringify({ prefs, favs: [...favs], data })); } catch {} };
+
+const el = (tag, cls, text) => {
+  const e = document.createElement(tag);
+  if (cls) e.className = cls;
+  if (text != null) e.textContent = text;
+  return e;
+};
+const parkTime = iso => {
+  const d = new Date(iso);
+  return iso && !isNaN(d) ? d.toLocaleTimeString('en-US', { timeZone: 'America/New_York', hour: 'numeric', minute: '2-digit' }) : '';
+};
+
+function toRide(e, park) {
+  const q = e.queue || {}, open = e.status === 'OPERATING', extra = [];
+  const wait = open && isNum(q.STANDBY?.waitTime) ? q.STANDBY.waitTime : null;
+  if (open) {
+    if (isNum(q.SINGLE_RIDER?.waitTime)) extra.push(`Single rider ${q.SINGLE_RIDER.waitTime} min`);
+    if (q.RETURN_TIME?.state === 'AVAILABLE') extra.push(`Lightning Lane ${parkTime(q.RETURN_TIME.returnStart)}`.trim());
+    const p = q.PAID_RETURN_TIME;
+    if (p?.state === 'AVAILABLE') {
+      const cost = p.price?.formatted || '';
+      extra.push(['Single Pass', cost, parkTime(p.returnStart)].filter(Boolean).join(' '));
+    }
+  }
+  return { id: e.id, name: e.name, park: park.name, status: e.status, wait, extra };
+}
+
+async function loadPark(park) {
+  const r = await fetch(API + park.id + '/live', { cache: 'no-store', signal: AbortSignal.timeout(15000) });
+  if (!r.ok) throw new Error('HTTP ' + r.status);
+  const j = await r.json();
+  if (!Array.isArray(j.liveData)) throw new Error('Unexpected data');
+  data[park.id] = { at: Date.now(), rides: j.liveData.filter(e => e.entityType === 'ATTRACTION').map(e => toRide(e, park)) };
+}
+
+async function refresh() {
+  if (busy) return;
+  busy = true; lastTry = Date.now();
+  $('refresh').disabled = true; $('refresh').textContent = 'Loading…';
+  const res = await Promise.allSettled(PARKS.map(loadPark));
+  failed = PARKS.filter((p, i) => res[i].status === 'rejected');
+  res.forEach(r => r.reason && console.error(r.reason));
+  busy = false;
+  $('refresh').disabled = false; $('refresh').textContent = 'Refresh';
+  save(); render();
+}
+
+function showStatus() {
+  const shown = PARKS.filter(p => prefs.park === 'all' || p.id === prefs.park).map(p => data[p.id]?.at).filter(Boolean);
+  if (!shown.length) { $('status').textContent = busy ? 'Loading live waits…' : 'No data yet'; return; }
+  const at = Math.min(...shown), min = Math.floor((Date.now() - at) / 60000);
+  $('status').textContent = `Updated ${new Date(at).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })} (${min < 1 ? 'just now' : min < 60 ? min + ' min ago' : 'over an hour ago'})`;
+}
+
+function render() {
+  for (const b of $('parks').children) b.setAttribute('aria-pressed', b.dataset.id === prefs.park);
+  const find = $('search').value.trim().toLowerCase();
+  const rides = PARKS.filter(p => prefs.park === 'all' || p.id === prefs.park)
+    .flatMap(p => data[p.id]?.rides || [])
+    .filter(r => (!prefs.waits || r.wait != null) && (!prefs.favs || favs.has(r.id)) && r.name.toLowerCase().includes(find));
+  // Rides without a wait always sort last: open, then down, closed, refurbishment.
+  const rank = r => r.wait != null ? 0 : 1 + Math.max(0, Object.keys(STATUS).indexOf(r.status));
+  const byName = (a, b) => a.name.localeCompare(b.name);
+  rides.sort((a, b) => prefs.sort === 'name' ? byName(a, b)
+    : rank(a) - rank(b) || (prefs.sort === 'long' ? b.wait - a.wait : a.wait - b.wait) || byName(a, b));
+
+  $('list').replaceChildren(...rides.map(r => {
+    const li = el('li', r.wait == null ? 'off' : ''), w = el('div', 'wait'), mid = el('div');
+    if (r.wait != null) w.append(el('b', '', r.wait), 'min'); else w.textContent = r.status === 'OPERATING' ? 'Open, no wait posted' : STATUS[r.status] || r.status;
+    mid.append(el('div', 'name', r.name), el('div', 'meta', [prefs.park === 'all' && r.park, ...r.extra].filter(Boolean).join(' · ')));
+    if (r.wait != null) {
+      const bar = el('div', 'bar'), i = el('i');
+      i.style.width = Math.min(100, r.wait / 1.2) + '%';
+      i.style.background = r.wait <= 20 ? '#1fa971' : r.wait <= 45 ? '#eba50b' : '#e2453c';
+      bar.append(i); mid.append(bar);
+    }
+    const s = el('button', 'star', favs.has(r.id) ? '★' : '☆');
+    s.setAttribute('aria-pressed', favs.has(r.id));
+    s.setAttribute('aria-label', 'Favorite ' + r.name);
+    s.dataset.ride = r.id;
+    li.append(w, mid, s);
+    return li;
+  }));
+
+  const loaded = PARKS.some(p => data[p.id]);
+  $('count').textContent = rides.length ? `${rides.length} ${rides.length === 1 ? 'ride' : 'rides'}`
+    : !loaded ? '' : prefs.favs ? 'No favorites match. Tap a star to add one, or clear a filter.'
+    : prefs.waits ? 'No posted waits match. The parks may be closed. Clear “Only rides with a posted wait” to see every ride.' : 'No rides match.';
+  $('note').hidden = !failed.length;
+  $('note').textContent = failed.length ? `Could not update ${failed.map(p => p.name).join(', ')}. ${failed.some(p => data[p.id]) ? 'Those waits are from an earlier update. ' : ''}Check your connection, then tap Refresh.` : '';
+  showStatus();
+}
+
+$('parks').append(...[{ id: 'all', name: 'All parks' }, ...PARKS].map(p => {
+  const b = el('button', '', p.name);
+  b.dataset.id = p.id;
+  b.onclick = () => { prefs.park = p.id; save(); render(); };
+  return b;
+}));
+$('sort').value = prefs.sort;
+$('sort').onchange = e => { prefs.sort = e.target.value; save(); render(); };
+for (const k of ['waits', 'favs']) {
+  $(k).checked = prefs[k];
+  $(k).onchange = e => { prefs[k] = e.target.checked; save(); render(); };
+}
+$('search').oninput = render;
+$('list').onclick = e => {
+  const id = e.target.dataset.ride;
+  if (!id) return;
+  favs.has(id) ? favs.delete(id) : favs.add(id);
+  save(); render();
+  document.querySelector(`[data-ride="${CSS.escape(id)}"]`)?.focus();
+};
+$('refresh').onclick = refresh;
+const tick = () => { if (!document.hidden) { showStatus(); if (Date.now() - lastTry >= REFRESH_MS) refresh(); } };
+setInterval(tick, 15000);
+document.addEventListener('visibilitychange', tick);
+render();
+refresh();
+}
+</script>
+</body>
+</html>
